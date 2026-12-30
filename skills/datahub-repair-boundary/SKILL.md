@@ -31,13 +31,13 @@ Designed to work across Claude Code, Cursor, Codex, Copilot, Gemini CLI, Windsur
 
 ## Not This Skill
 
-| If the user wants to...                                    | Use this instead                  |
-| ---------------------------------------------------------- | --------------------------------- |
-| Trace what feeds into or out of an asset                    | `/datahub-lineage`                |
-| Know who owns an asset, or what it is                       | `/datahub-search`                 |
-| Add or update descriptions, tags, owners                    | `/datahub-enrich`                 |
-| Create assertions, run quality checks, manage incidents     | `/datahub-quality`                |
-| Judge whether a change is risky before merge                | an impact or change-safety skill  |
+| If the user wants to...                                 | Use this instead                 |
+| ------------------------------------------------------- | -------------------------------- |
+| Trace what feeds into or out of an asset                | `/datahub-lineage`               |
+| Know who owns an asset, or what it is                   | `/datahub-search`                |
+| Add or update descriptions, tags, owners                | `/datahub-enrich`                |
+| Create assertions, run quality checks, manage incidents | `/datahub-quality`               |
+| Judge whether a change is risky before merge            | an impact or change-safety skill |
 
 **Key boundary.** Impact analysis answers "what does this reach, and how bad would it be". This skill answers "given what the graph can and cannot prove, am I allowed to write the repair, and if not, which named condition blocked me".
 
@@ -57,6 +57,73 @@ Run these in order. Any block is terminal for automatic repair: report the condi
 6. Generate only for what survived, then prove the generated code builds.
 7. Re-read the graph before any external action.
 8. Write back a decision that says what was reviewed, not what was merged.
+
+---
+
+## DataHub commands for each step
+
+Steps 5 and 6 work on files and builds, so they need no DataHub command.
+
+Keep URNs and column names in single quotes, and reject one that contains `'`, a backtick, `$`, `|`, `;`, `&`, `<`, `>` or a newline. An error or a timeout is a block, not an empty result.
+
+Use the warehouse table as `<SOURCE_URN>`, not its dbt node. dbt models name the warehouse column when they read another model.
+
+### Steps 1 and 4: source and destination columns
+
+```bash
+datahub get --urn '<SOURCE_URN>' --aspect schemaMetadata --aspect siblings
+```
+
+The column that changes must be in `fields[].fieldPath`, and the new name must not be. Ignore letter case and the parts in brackets when you compare: `[version=2.0].[type=string].email` is the column `email`.
+
+### Step 2: reachable assets, and direct readers of the column
+
+```bash
+datahub lineage --urn '<SOURCE_URN>' --direction downstream --count 1000 --format json
+datahub lineage --urn '<SOURCE_URN>' --direction downstream --column '<column>' --count 1000 --format json
+```
+
+- The first result is every downstream asset the graph returns to you.
+- The second is the assets on a column path from `<column>`, however far away.
+
+Spell the column as in `fieldPath`, without the parts in brackets. If there were any, run the second command with the full `fieldPath` too, and join the results. If `metadata.capped` is true, raise `--count` and run the command again. A wrong URN or column gives an empty list and no error, so do step 1 first.
+
+If the source's `siblings` name a dbt node, run both commands on that node too, and join the results. Its column counts as the source column below. Leave out the source table and that node when they appear in the results, because the node's file writes the column instead of reading it.
+
+A column path does not make an asset a reader of the source column. If `mart` reads `stg` and `stg` reads the source, `mart` is in the second result, but its file names a column of `stg`. So read each dataset in the second result, and each dbt node that its `siblings` name:
+
+```bash
+datahub get --urn '<CONSUMER_URN>' --aspect upstreamLineage --aspect siblings --aspect datasetProperties
+```
+
+Then sort them:
+
+- **A dbt node with `node_type` `source` in its `customProperties`** is another name for the warehouse table it points at, never a consumer. If its own `fineGrainedLineages` name the source column, its column counts as the source column below.
+- **A dbt model and the table it builds** are `siblings` and one consumer. Judge it by the dbt node, because the warehouse can record the compiled SQL instead of the model's file.
+- **A direct reader** has the source column in the `upstreams` of one of its `fineGrainedLineages`. Only a direct reader may be repaired, and it keeps its own output names, with an alias such as `new_name as old_name`. If an output name has to change, run the whole procedure from that asset first, and drop this repair if any of its readers is refused.
+- **Everything else** in either result goes to manual review.
+
+`/datahub-lineage` avoids this aspect and asks before it goes past 3 hops. Here the aspect is the evidence, and the full walk, which is the default of `datahub lineage`, is what you hand back.
+
+### Step 3: one implementation
+
+dbt ingestion records `dbt_package_name` and `dbt_file_path` in the `customProperties` you read in step 2. Match both against the repositories you were given. Then search all of them for another model that builds the same relation, by file name or `alias`. Two dbt projects that build one relation share one URN, unless each has its own platform instance, and DataHub keeps only the properties that were ingested last. The graph then never shows the other file.
+
+- **One file matches and no other builds the relation:** that is the implementation.
+- **More than one candidate:** condition 1.
+- **None matches, or the properties are missing:** manual review, with the reason "no implementation found". This is normal for charts, for tables that dbt does not build, and for dbt Cloud, whose ingestion leaves `dbt_file_path` out.
+
+### Step 7: the same reads again
+
+Repeat the reads of steps 1 and 2. Compare the columns, both asset lists, the `fineGrainedLineages` of every dataset in the second one, and the file of each consumer you will edit. Any difference from what you planned from is condition 5.
+
+### Step 8: the decision
+
+After the user approves, write it with the `createDocument` mutation in `/datahub-enrich`, with the source in `relatedAssets` and `state: PUBLISHED`. Without the state it stays unpublished, so other users may not see the decision. Then read it back by URN, which does not go through the search index:
+
+```bash
+datahub get --urn '<DOCUMENT_URN>'
+```
 
 ---
 
@@ -87,7 +154,7 @@ BLOCKED  ambiguous-mapping
 
 **Why that is not enough:** reachability says a path exists. It does not say the asset reads the column you are changing. Column-level lineage says that; asset-level lineage does not.
 
-**Do:** separate the two populations explicitly. Repair only where column evidence exists. Route the rest to manual review with the reason attached.
+**Do:** separate the two populations explicitly. Repair only where the asset's own column lineage names the column you are changing. A column path that runs through another model is not enough, because that asset's file names the other model's column. Route the rest to manual review with the reason attached.
 
 **Do not:** infer usage from reachability and generate a patch anyway. This is the single most common way to produce a confident, wrong edit, because the output looks identical to a correct one.
 
@@ -128,11 +195,7 @@ FAILED  empty-execution
 
 **Do not:** trust a single read taken at planning time, and do not treat a disagreement as transient.
 
-> On DataHub specifically, lineage reads through the MCP server currently issue
-> `searchAcrossLineage` without `skipCache`, and the exposed tool schema has no
-> cache-bypass option (verified against `tools/lineage.py` on 2026-08-09). Until
-> that lands, an independent uncached read is the only way to detect this class
-> of drift.
+> On DataHub specifically, the server keeps a lineage answer for 10 minutes by default (`CACHE_TTL_SECONDS`). The `get_lineage` MCP tool can return that old answer, and so can a `searchAcrossLineage` query without `skipCache: true`. `datahub lineage` does not use the stored answer. A program that hosts the MCP tools can skip it for a request with `SearchFlagsOverride`, in DataHub Core from 1.10 and in `mcp-server-datahub` from 0.8.0. Skipping the cache does not help with a write so recent that the graph index does not have it yet.
 
 ---
 
@@ -148,8 +211,11 @@ Refuse when the statement contains any of:
 - a subquery or nested statement
 - a lateral relation
 - more than one top-level relation
+- a `*` projection, a macro that expands to one, or a whole row such as
+  `to_jsonb(o)`, since the renamed column passes through it and changes the
+  output of a file that may never name it
 - anything that is not a plain `SELECT`, since `UPDATE`, `INSERT`, `DELETE` and
-`MERGE` introduce their own relation scoping
+  `MERGE` introduce their own relation scoping
 
 Preserve rather than rewrite:
 
@@ -167,13 +233,13 @@ Preserve rather than rewrite:
 Write the decision, not the outcome.
 
 - Record `approved-for-review`, never `approved-to-merge`. Merging is a human
-act and the record should not imply otherwise.
+  act and the record should not imply otherwise.
 - Bind the decision to a hash of the exact plan it approves, so it cannot be
-read as approving a later one.
+  read as approving a later one.
 - Read every value back through a **fresh** client before treating the write as
-done. A write is acknowledged before the search index reflects it, so read back URN-direct rather than through search.
+  done. A write is acknowledged before the search index reflects it, so read back URN-direct rather than through search.
 - Keep the rejected candidates and the manual-review population in the record.
-What was declined is evidence; dropping it makes the run unauditable.
+  What was declined is evidence; dropping it makes the run unauditable.
 
 ---
 
@@ -182,16 +248,9 @@ What was declined is evidence; dropping it makes the run unauditable.
 State these rather than implying otherwise.
 
 - **Absence from the graph is not proof of absence.** An asset with no recorded
-lineage may still have consumers. Say so in the output.
+  lineage may still have consumers. Say so in the output.
+- **A cut-off lineage walk can look complete.** By default the server returns an error when a walk is too large or too slow. If its operator turned partial results on, it returns what it has, and `datahub lineage` does not say so.
 - **Column-level evidence is a floor, not a guarantee.** It proves a column is
-referenced, not that a rename is semantically safe for every reader.
+  referenced, not that a rename is semantically safe for every reader.
 - **An offline re-verification of captured evidence** proves internal
-consistency. It does not establish that any external service is currently reachable, or that the captured evidence was true when captured.
-
----
-
-## Where this came from
-
-Distilled from RippleProof, a bounded PostgreSQL column-rename agent built for the Build with DataHub Agent Hackathon. Every condition above is one it refuses on, and the refusals are measured rather than asserted: a deterministic corpus of 14 cases, 8 of which exist only to check that it still declines, producing 0 false repairs. A false repair is any automatic plan produced for a case declared to require human review.
-
-The corpus and one full captured campaign, including three refusals in a single run, are readable at <https://itxcrusher.github.io/ripple-proof/examples/>. Source: <https://github.com/itxcrusher/ripple-proof>.
+  consistency. It does not establish that any external service is currently reachable, or that the captured evidence was true when captured.

@@ -10,15 +10,15 @@ An agent is about to generate or apply a repair on the strength of lineage: patc
 
 ## The five blocking conditions
 
-| Condition            | The naive result                        | The boundary                                      |
-| -------------------- | --------------------------------------- | ------------------------------------------------- |
-| Ambiguous mapping    | picks one implementation and patches it | stop, return every candidate, require a human pick |
-| Reachable not used   | patches on asset-level reachability     | repair only on column evidence, route the rest     |
-| Destination collision| renames onto a live column              | check the destination first, refuse on collision   |
-| Empty execution      | reads exit zero as proof                | assert the expected node set, not the exit code    |
-| Stale graph          | acts on a plan built from an older read | re-read before acting, disagreement is terminal    |
+| Condition             | The naive result                        | The boundary                                       |
+| --------------------- | --------------------------------------- | -------------------------------------------------- |
+| Ambiguous mapping     | picks one implementation and patches it | stop, return every candidate, require a human pick |
+| Reachable not used    | patches on asset-level reachability     | repair only direct readers, route the rest         |
+| Destination collision | renames onto a live column              | check the destination first, refuse on collision   |
+| Empty execution       | reads exit zero as proof                | assert the expected node set, not the exit code    |
+| Stale graph           | acts on a plan built from an older read | re-read before acting, disagreement is terminal    |
 
-Plus a SQL scope preflight: refuse any file whose column ownership cannot be proven (joins, CTEs, set operations, subqueries, lateral relations, anything that is not a plain `SELECT`), and preserve strings, comments, dollar-quoted bodies and templating rather than rewriting them.
+Plus a SQL scope preflight: refuse any file whose column ownership cannot be proven (joins, CTEs, set operations, subqueries, lateral relations, `*` projections, anything that is not a plain `SELECT`), and preserve strings, comments, dollar-quoted bodies and templating rather than rewriting them.
 
 ## Relationship to the other change skills
 
@@ -26,6 +26,4 @@ Plus a SQL scope preflight: refuse any file whose column ownership cannot be pro
 
 ## Provenance
 
-Distilled from [RippleProof](https://github.com/itxcrusher/ripple-proof), built for the Build with DataHub Agent Hackathon. The conditions are measured rather than asserted: a deterministic corpus of 14 cases, 8 existing only to check the agent still declines, with 0 false repairs.
-
-One captured campaign, including three refusals in a single run, is readable with no install at <https://itxcrusher.github.io/ripple-proof/examples/>.
+Distilled from [RippleProof](https://github.com/itxcrusher/ripple-proof), an agent that repairs dbt models after a column rename.
